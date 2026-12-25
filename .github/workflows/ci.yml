@@ -2,53 +2,54 @@ name: pika archlinux with yay docker image
 
 on:
   push:
-    # Publish `main` as Docker `latest` image.
-    branches:
-      - main
-      - seed
-
-    # Publish `v1.2.3` tags as releases.
-    tags:
-      - v*
-
-  # Run tests for any PRs.
+    branches: [main]
   pull_request:
+  # Arch moves every day: an old image means a long first upgrade and expired keys.
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: archlinux-yay-${{ github.ref }}
 
 env:
-  IMAGE_NAME: archlinux-yay
+  IMAGE: ghcr.io/pikaos-linux/archlinux-yay
 
 jobs:
-  # Push image to GitHub Packages.
-  # See also https://docs.docker.com/docker-hub/builds/
   push:
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       packages: write
       contents: read
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
       - name: Build image
-        run: docker build . --file Dockerfile --tag $IMAGE_NAME --label "runnumber=${GITHUB_RUN_ID}"
+        run: docker build --no-cache --pull --tag "$IMAGE:latest" --label "runnumber=${GITHUB_RUN_ID}" .
 
-      - name: Log in to registry
-        # This is where you will update the personal access token to GITHUB_TOKEN
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u $ --password-stdin
+      - name: Check that yay installs from Arch and from the AUR as a normal user
+        run: |
+          docker run --rm -i "$IMAGE:latest" bash -es <<'EOF'
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+          su - tester -c 'yay -Sy --noconfirm figlet cbonsai'
+          command -v figlet cbonsai
+          EOF
 
       - name: Push image
+        if: github.event_name != 'pull_request'
         run: |
-          IMAGE_ID=ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for tag in "$(date +%Y%m%d)" latest; do
+            docker tag "$IMAGE:latest" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
 
-          # Change all uppercase to lowercase
-          IMAGE_ID=$(echo $IMAGE_ID | tr '[A-Z]' '[a-z]')
-          # Strip git ref prefix from version
-          VERSION=$(echo "${{ github.ref }}" | sed -e 's,.*/\(.*\),\1,')
-          # Strip "v" prefix from tag name
-          [[ "${{ github.ref }}" == "refs/tags/"* ]] && VERSION=$(echo $VERSION | sed -e 's/^v//')
-          # Use Docker `latest` tag convention
-          [ "$VERSION" == "main" ] && VERSION=latest
-          echo IMAGE_ID=$IMAGE_ID
-          echo VERSION=$VERSION
-          docker tag $IMAGE_NAME $IMAGE_ID:$VERSION
-          docker push $IMAGE_ID:$VERSION
+      # GitHub stops schedules of a repository without commits for 60 days.
+      - name: Keep the weekly build going
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/ci.yml/enable"
